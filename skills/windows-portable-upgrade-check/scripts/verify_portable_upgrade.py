@@ -1091,34 +1091,7 @@ def execute_verification(
         )
     )
 
-    # --- STEP 4: Windows Platform Gate ---
-    if effective_platform != "win32":
-        steps.append(
-            StepRecord(
-                step_id="PLATFORM_WINDOWS_CHECK",
-                phase="Environment & Isolation",
-                title="Verify Windows runtime environment",
-                expected="Native Windows (win32) runtime available to execute portable Windows application.",
-                actual=f"Current platform is '{effective_platform}', not Windows ('win32'). Cannot launch Windows portable app.",
-                status="UNVERIFIED",
-                reason_code="NON_WINDOWS_ENV",
-                evidence={"platform": effective_platform},
-            )
-        )
-        return finalize_result()
-
-    steps.append(
-        StepRecord(
-            step_id="PLATFORM_WINDOWS_CHECK",
-            phase="Environment & Isolation",
-            title="Verify Windows runtime environment",
-            expected="Native Windows (win32) runtime available.",
-            actual=f"Confirmed Windows runtime ({platform.platform()}).",
-            status="PASS",
-        )
-    )
-
-    # --- STEP 5: Isolation Pre-Flight Gate ---
+    # --- STEP 4: Isolation Pre-Flight Gate (static safety check runs on all OSes) ---
     if isolation_mode in {"none", "unisolatable", "unknown"} or doc_inspection["unisolatable_hits"]:
         reason_detail = (
             "; ".join(doc_inspection["unisolatable_hits"])
@@ -1207,6 +1180,33 @@ def execute_verification(
             title="Verify test configuration & data isolation",
             expected="Test data isolated strictly inside temporary workspace; real host user data untouched.",
             actual=f"Isolation verified (mode={isolation_mode}, data_dir={active_data_dir}). {safe_msg}",
+            status="PASS",
+        )
+    )
+
+    # --- STEP 5: Windows Platform Gate ---
+    if effective_platform != "win32":
+        steps.append(
+            StepRecord(
+                step_id="PLATFORM_WINDOWS_CHECK",
+                phase="Environment & Isolation",
+                title="Verify Windows runtime environment",
+                expected="Native Windows (win32) runtime available to execute portable Windows application.",
+                actual=f"Current platform is '{effective_platform}', not Windows ('win32'). Cannot launch Windows portable app.",
+                status="UNVERIFIED",
+                reason_code="NON_WINDOWS_ENV",
+                evidence={"platform": effective_platform},
+            )
+        )
+        return finalize_result()
+
+    steps.append(
+        StepRecord(
+            step_id="PLATFORM_WINDOWS_CHECK",
+            phase="Environment & Isolation",
+            title="Verify Windows runtime environment",
+            expected="Native Windows (win32) runtime available.",
+            actual=f"Confirmed Windows runtime ({platform.platform()}).",
             status="PASS",
         )
     )
