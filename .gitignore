@@ -1,0 +1,18 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# Generated sample ZIP artifacts & local run outputs
+examples/sample-app/dist/
+*.zip
+*.log
+tmp/
+.tmp/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

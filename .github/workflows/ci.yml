@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run full Windows acceptance & unit test suite
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tests -v
+
+      - name: Verify reproducible sample ZIP build
+        shell: pwsh
+        run: |
+          python examples/sample-app/build_sample_zips.py --output-dir "$env:TEMP/wpuc-ci-samples"
+
+  test-linux-unverified-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run cross-platform & non-Windows UNVERIFIED tests
+        run: |
+          python -m unittest discover -s tests -v
