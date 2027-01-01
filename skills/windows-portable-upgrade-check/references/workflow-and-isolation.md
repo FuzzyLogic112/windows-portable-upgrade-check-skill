@@ -24,6 +24,10 @@ Before launching any binary, inspect the target project's `README.md`, `UPGRADE.
 
 ## 3. Verification Profile JSON Schema
 
+Only run trusted apps and reviewed profiles. A work directory is not an OS sandbox: child processes may reach data outside it regardless of the declared path. Choose a new empty workspace for every run. Use a disposable Windows VM/Sandbox when genuine host isolation is needed.
+
+The `relative_data_dir` and each `upgrade.preserve_paths` entry must be relative to the app root. Nested paths are supported; absolute or parent-traversing paths and links/reparse points are not supported. When both a parent and its descendants are listed, the parent protects its entire subtree. If a partial upgrade is interrupted, the tool records failure, retains the backup, and does not claim the unexecuted recovery succeeded.
+
 Use this schema with `scripts/verify_portable_upgrade.py run --profile <file>`:
 
 ```json
@@ -69,6 +73,15 @@ Use this schema with `scripts/verify_portable_upgrade.py run --profile <file>`:
   }
 }
 ```
+
+### Output contract for exact checks
+
+- `version`: print the version alone, or one unambiguous dotted version on a single app-labelled line (e.g. `PortableNotes 1.0.0`). Substrings and other version suffixes do not match. For other version schemes, print the exact expected string.
+- `read_records`: print one `id: text` line per record, or JSON mapping IDs to text, or a JSON array of objects with string `id` and `text` fields (optionally wrapped in `records`). A record only matches when the same exact ID has the expected body, not when unrelated fields contain each fragment.
+- `read_setting` / `read_new_setting`: print the exact value or `key=value`; do not append diagnostic text.
+- If an app has a different CLI format, use a small reviewed adapter command to output these formats. Do not parse a success message that did not actually read persisted data.
+
+The platform override used by internal cross-platform diagnostics never makes a non-Windows host count as a genuine Windows pass.
 
 ### Supported Template Variables in `commands`
 - `{app_dir}`: active or rolled-back extracted application directory

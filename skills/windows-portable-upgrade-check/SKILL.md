@@ -11,13 +11,13 @@ Verify end-to-end that upgrading a Windows portable ZIP application from an old 
 
 ## Hard Guardrails (Read First)
 
-1. **Synthetic data only; zero host contamination.** Never read, copy, mutate, or "temporarily back up and restore" real `%APPDATA%`, `%LOCALAPPDATA%`, `%PROGRAMDATA%`, `Program Files`, or user documents. Everything runs inside an isolated temporary extraction directory.
+1. **Synthetic data only; zero host contamination.** Never read, copy, mutate, or "temporarily back up and restore" real `%APPDATA%`, `%LOCALAPPDATA%`, `%PROGRAMDATA%`, `Program Files`, or user documents. Only reviewed, trusted applications and profiles may run. File-path checks constrain the declared test directories; they do not constrain all subprocess access and are not an OS sandbox. Use a disposable Windows VM/Sandbox for untrusted or unisolatable apps.
 2. **Never fake isolation.** If project docs show the app hardcodes `%APPDATA%` / Registry with no portable mode, env var override, or CLI `--data-dir` switch (note: overriding `$env:APPDATA` does NOT isolate apps calling `SHGetKnownFolderPath`), STOP before launching and mark the run `UNVERIFIED`.
 3. **Strict three-state verdict contract.** Every step and the overall report use ONLY `PASS`, `FAIL`, or `UNVERIFIED` (never "CONDITIONAL PASS" or "SMOKE CHECK ONLY"):
    - `PASS`: all required steps executed on Windows and verified with concrete evidence.
    - `FAIL`: any integrity check, version match, persistence check, upgrade retention check, new write check, or rollback check failed (pinpoint exact Step ID and failure evidence).
    - `UNVERIFIED`: non-Windows host, missing old/new package, unisolatable config/data, or inability to launch the app.
-4. **Trusted downloads only.** Accept local ZIP paths or HTTPS GitHub Release asset URLs (`https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>`). Reject arbitrary URLs. Always validate ZIP entries against Zip Slip (`..` or absolute paths) before extraction.
+4. **Trusted downloads only.** Accept local ZIP paths or HTTPS GitHub Release asset URLs (`https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>`). Reject arbitrary URLs. Store releases in role-specific folders, recheck the recorded SHA-256 before every extraction (including rollback), and require a new empty work directory. Always validate ZIP entries against Zip Slip (`..` or absolute paths) before extraction.
 5. **Independent-directory rollback.** Restore the old ZIP + pre-upgrade backup into a **separate** directory (not by overwriting the upgraded folder in place) and confirm post-upgrade writes do not leak into the restored state.
 
 ## Required Verification Workflow
@@ -66,7 +66,7 @@ Follow all five stages in order. Invoke bundled scripts through their interprete
 
 1. Extract the verified old ZIP into a brand-new sibling directory `<work_dir>/rollback-old/` and restore `<work_dir>/backups/pre-upgrade-data/` into its isolated data path (verifying SHA-256 hashes match the backup).
 2. Launch the restored old version and verify:
-   - Reported version equals the old version.
+   - Reported version equals the old version, not merely a substring.
    - Original synthetic record (`SYNTH-REC-001`) and original setting (`theme=high-contrast`) match pre-upgrade state.
    - Post-upgrade synthetic record (`SYNTH-REC-002`) is absent (no state leakage).
 3. Generate the standardized Markdown acceptance report containing versions, checksums, documentation summary, step-by-step expected vs actual table, and failure/unverified evidence.
@@ -75,7 +75,7 @@ Follow all five stages in order. Invoke bundled scripts through their interprete
 
 ### CLI / Scriptable Portable Apps (Automated End-to-End)
 
-Build a verification profile JSON (see `references/workflow-and-isolation.md`) and run:
+Build a verification profile JSON (see `references/workflow-and-isolation.md`) using the documented exact-output contract for versions, ID/record pairs, and setting values. Run in a new empty test directory. Interrupted upgrades retain the backup but independent recovery remains UNVERIFIED until executed. Then run:
 
 ```powershell
 # PowerShell 5.1+ wrapper (handles UTF-8 and Chinese + spaces paths cleanly)
