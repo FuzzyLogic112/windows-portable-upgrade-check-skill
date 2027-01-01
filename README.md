@@ -17,6 +17,14 @@
 
 ---
 
+### 安全边界和验收证据
+
+- 本工具只约束测试目录及合成数据，不是 Windows Sandbox 或虚拟机，不会限制目标进程的所有资源访问。执行前必须审查应用、来源、Profile JSON 和启动命令；对于不可信或无法确认隔离机制的应用，停止本机测试，改用可丢弃 Windows VM / Sandbox。
+- 每次执行使用新建的空工作目录。不同版本同名 ZIP 分开保存，解包前复核已经记录的 SHA-256。若包名相同，使用各版本独立的 `old_sha256` / `new_sha256` 提供对应官方校验值。保留路径支持嵌套相对目录，不支持绝对路径、上级目录或链接。
+- 版本与记录正文按字段精确核对。非标准 CLI 输出应经已审查的适配命令整理成约定格式，详见 [Profile 规范](skills/windows-portable-upgrade-check/references/workflow-and-isolation.md)。
+- 升级复制中断后保留此前的备份，并明确标记中断后恢复未验证；不可把失败后仅存在备份当作回滚成功。
+- 跨平台回归中的平台覆盖是诊断，非 Windows 原生验收；只有 Windows 实际执行才允许完整 PASS。
+
 ## 近似开源项目调研与本项目补齐的缺口
 
 开工前按开源优先原则对 GitHub 与 Agent Skills 生态进行了实查，重点核验了以下近似项目：
@@ -135,7 +143,8 @@ windows-portable-upgrade-check-skill/
 │       ├── build_sample_zips.py                    # 确定性微型 Windows 免安装样例 ZIP 构建器
 │       └── README.md                               # 样例构建与 3 场景手动演练说明
 ├── tests/
-│   └── test_upgrade_check.py                       # 14 项单元与 Windows 端到端回归测试
+│   ├── test_upgrade_check.py                       # 基础单元与 Windows 端到端回归测试
+│   └── test_verification_integrity.py               # 两版合成 ZIP、同名下载、精确匹配及中断回归
 ├── reports/
 │   └── sample-acceptance-report.md                 # 真实 Windows 运行产出的完整验收报告
 ├── scripts/

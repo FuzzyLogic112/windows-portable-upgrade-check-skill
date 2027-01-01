@@ -20,6 +20,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -27,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
@@ -49,9 +50,6 @@ UNISOLATABLE_DOC_PATTERNS = [
     re.compile(r"hardcoded\s+to\s+%?(APPDATA|LOCALAPPDATA|PROGRAMDATA)%?", re.IGNORECASE),
     re.compile(r"无法隔离|不支持隔离|固定写入\s*%?(APPDATA|LOCALAPPDATA)%?", re.IGNORECASE),
 ]
-
-HOST_SENSITIVE_ENV_VARS = ("APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "ProgramFiles", "ProgramFiles(x86)")
-
 
 @dataclasses.dataclass
 class StepRecord:
@@ -196,8 +194,8 @@ def load_checksums(checksum_source: Optional[str], download_dir: Path) -> Tuple[
 
 def safe_extract_zip(zip_path: Path, dest_dir: Path, strip_single_root: bool = True) -> List[str]:
     """Safely extract ZIP preventing Zip Slip / path traversal."""
+    reject_link(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    dest_resolved = dest_dir.resolve()
     extracted: List[str] = []
 
     with zipfile.ZipFile(zip_path, "r") as zf:
@@ -215,6 +213,7 @@ def safe_extract_zip(zip_path: Path, dest_dir: Path, strip_single_root: bool = T
             if any(p == ".." for p in parts):
                 raise ValueError(f"Unsafe path traversal (Zip Slip) in ZIP: {info.filename!r}")
             if parts:
+                normalize_relative_path(raw_name)
                 top_segments.add(parts[0])
 
         strip_prefix = ""
@@ -244,9 +243,7 @@ def safe_extract_zip(zip_path: Path, dest_dir: Path, strip_single_root: bool = T
             if not rel_name:
                 continue
 
-            target_path = (dest_dir / Path(*rel_name.split("/"))).resolve()
-            if not is_path_within(target_path, dest_resolved):
-                raise ValueError(f"Extracted path escapes destination directory: {info.filename!r}")
+            target_path = app_child(dest_dir, rel_name)
 
             if info.is_dir() or raw_name.endswith("/"):
                 target_path.mkdir(parents=True, exist_ok=True)
@@ -266,9 +263,116 @@ def is_path_within(candidate: Path, parent: Path) -> bool:
         return False
 
 
+def normalize_relative_path(value: str) -> str:
+    """Return a portable path relative to app root; reject path escapes and ambiguous names."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("Expected a non-empty relative app path.")
+    value = value.replace("\\", "/")
+    parts = value.split("/")
+    if (PureWindowsPath(value).anchor or any(
+        part == ".." or ":" in part or "\x00" in part
+        for part in parts
+    )):
+        raise ValueError(f"Expected a relative app path with no traversal: {value!r}")
+    parts = [part for part in parts if part not in {"", "."}]
+    if not parts or any(part.endswith((".", " ")) or PureWindowsPath(part).is_reserved() for part in parts):
+        raise ValueError(f"Ambiguous or empty app path: {value!r}")
+    return "/".join(parts)
+
+
+def reject_link(path: Path) -> None:
+    """Reject links and Windows reparse points before touching test paths."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError(f"Linked/reparse path is unsupported in test workspace: {path}")
+
+
+def app_child(root: Path, relative: str) -> Path:
+    rel = normalize_relative_path(relative)
+    reject_link(root)
+    path = root
+    for part in rel.split("/"):
+        path = path / part
+        reject_link(path)
+    if path.resolve() == root.resolve() or not is_path_within(path, root):
+        raise ValueError(f"Path is not strictly within app root: {relative!r}")
+    return path
+
+
+def reject_linked_tree(root: Path) -> None:
+    reject_link(root)
+    if root.is_dir():
+        for child in root.iterdir():
+            reject_linked_tree(child)
+
+
+def path_key(rel: str) -> Tuple[str, ...]:
+    parts = tuple(normalize_relative_path(rel).split("/"))
+    return tuple(part.casefold() for part in parts) if os.name == "nt" else parts
+
+
+def version_matches(stdout: str, expected: str) -> bool:
+    """Match exact version output, or one unambiguous dotted version from app-labelled output."""
+    if not expected:
+        return False
+    if stdout.strip() == expected:
+        return True
+    if len(stdout.strip().splitlines()) != 1:
+        return False
+    versions = re.findall(r"(?<![\w.+-])v?\d+(?:\.\d+)+(?:[+-][\w.+-]+)?(?![\w.+-])", stdout)
+    return len(versions) == 1 and versions[0].removeprefix("v") == expected.removeprefix("v")
+
+
+def parse_records(stdout: str) -> Optional[List[Tuple[str, str]]]:
+    """Parse documented 'id: text' lines or JSON record arrays/maps, never substring matches."""
+    value = stdout.strip()
+    if value in {"", "(no records)"}:
+        return []
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        records = []
+        for line in value.splitlines():
+            key, sep, text = line.partition(": ")
+            if not sep or not key:
+                return None
+            records.append((key, text))
+        return records
+    if isinstance(parsed, dict) and isinstance(parsed.get("records"), list):
+        parsed = parsed["records"]
+    if isinstance(parsed, dict):
+        if all(isinstance(k, str) and isinstance(v, str) for k, v in parsed.items()):
+            return list(parsed.items())
+        return None
+    if isinstance(parsed, list) and all(
+        isinstance(r, dict) and isinstance(r.get("id"), str) and isinstance(r.get("text"), str)
+        for r in parsed
+    ):
+        return [(r["id"], r["text"]) for r in parsed]
+    return None
+
+
+def record_matches(stdout: str, record_id: str, text: str) -> bool:
+    records = parse_records(stdout)
+    return records is not None and [v for k, v in records if k == record_id] == [text]
+
+
+def record_absent(stdout: str, record_id: str) -> bool:
+    records = parse_records(stdout)
+    return records is not None and not any(k == record_id for k, _ in records)
+
+
+def setting_matches(stdout: str, key: str, value: str) -> bool:
+    return stdout.strip() in {value, f"{key}={value}"}
+
+
 def snapshot_directory(root: Path) -> Dict[str, Dict[str, Any]]:
     """Return relative-path -> {size, sha256} manifest for all files under root."""
     manifest: Dict[str, Dict[str, Any]] = {}
+    reject_linked_tree(root)
     if not root.exists():
         return manifest
     for item in sorted(root.rglob("*")):
@@ -391,18 +495,12 @@ def get_powershell_version() -> str:
 
 
 def check_host_safety_outside_workdir(target_path: Path, work_dir: Path) -> Tuple[bool, str]:
-    resolved = target_path.resolve()
-    if not is_path_within(resolved, work_dir):
-        return False, f"Resolved path '{resolved}' escapes temporary work directory '{work_dir.resolve()}'."
-    for var in HOST_SENSITIVE_ENV_VARS:
-        val = os.environ.get(var)
-        if val:
-            sensitive = Path(val).resolve()
-            if resolved == sensitive or is_path_within(resolved, sensitive):
-                # Allow if work_dir itself is under LOCALAPPDATA\Temp, only block if OUTSIDE work_dir
-                if not is_path_within(resolved, work_dir):
-                    return False, f"Resolved path touches host directory %{var}% ({sensitive})."
-    return True, "Strictly isolated inside temporary workspace."
+    try:
+        rel = target_path.relative_to(work_dir).as_posix()
+        app_child(work_dir, rel)
+        return True, "Declared data path is within the temporary workspace (not an OS sandbox)."
+    except (OSError, ValueError) as exc:
+        return False, f"Invalid workspace data path: {exc}"
 
 
 def format_command_template(
@@ -531,58 +629,60 @@ def apply_documented_upgrade(
     strip_single_root: bool = True,
 ) -> Dict[str, Any]:
     """Upgrade portable app according to documented method while preserving isolated data."""
-    staging_dir = work_dir / "_upgrade_staging"
+    preserve = {}
+    for rel in preserve_rel_paths:
+        normalized = normalize_relative_path(rel)
+        preserve[path_key(normalized)] = normalized
+    # A parent's entire subtree is already covered; avoid copying it twice.
+    preserve = {key: rel for key, rel in preserve.items()
+                if not any(key[:i] in preserve for i in range(1, len(key)))}
+    if active_app_dir.resolve() == work_dir.resolve() or not is_path_within(active_app_dir, work_dir):
+        raise ValueError("Active app must be strictly within work directory.")
+    reject_linked_tree(active_app_dir)
+    for rel in preserve.values():
+        app_child(active_app_dir, rel)
+    staging_dir = app_child(work_dir, "_upgrade_staging")
     if staging_dir.exists():
-        shutil.rmtree(staging_dir)
+        raise ValueError("Upgrade staging directory must be new.")
     extracted_new = safe_extract_zip(new_zip, staging_dir, strip_single_root=strip_single_root)
 
-    preserve_norm = {
-        p.replace("\\", "/").strip("/") for p in preserve_rel_paths if p and p.strip("/")
-    }
+    def protected(key: Tuple[str, ...]) -> bool:
+        return any(key[:len(parent)] == parent for parent in preserve)
 
-    if method == "replace_app_keep_data":
-        # Remove old files/dirs except preserved relative paths inside active_app_dir
-        for child in list(active_app_dir.iterdir()):
+    def ancestor(key: Tuple[str, ...]) -> bool:
+        return any(parent[:len(key)] == key for parent in preserve)
+
+    def prune(directory: Path) -> None:
+        for child in directory.iterdir():
             rel = child.relative_to(active_app_dir).as_posix()
-            if rel in preserve_norm:
+            key = path_key(rel)
+            app_child(active_app_dir, rel)
+            if protected(key):
                 continue
             if child.is_dir():
-                shutil.rmtree(child)
+                if ancestor(key):
+                    prune(child)
+                else:
+                    shutil.rmtree(child)
             else:
                 child.unlink()
-        # Copy new files from staging without overwriting preserved data paths
+
+    if method in {"replace_app_keep_data", "overlay_extract"}:
+        # A new file replacing a parent directory would make preserving descendants impossible.
+        for rel in extracted_new:
+            key = path_key(rel)
+            if not protected(key) and ancestor(key):
+                raise ValueError(f"New file conflicts with a preserved subtree: {rel}")
+        if method == "replace_app_keep_data":
+            prune(active_app_dir)
         copied: List[str] = []
         skipped_preserved: List[str] = []
         for rel in extracted_new:
-            top = rel.split("/")[0]
-            if rel in preserve_norm or top in preserve_norm:
-                if (active_app_dir / rel).exists():
-                    skipped_preserved.append(rel)
-                    continue
-            src = staging_dir / rel
-            dst = active_app_dir / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-            copied.append(rel)
-        shutil.rmtree(staging_dir)
-        return {
-            "method": method,
-            "target_app_dir": str(active_app_dir),
-            "copied_files": copied,
-            "skipped_preserved": skipped_preserved,
-        }
-
-    if method == "overlay_extract":
-        copied = []
-        skipped_preserved = []
-        for rel in extracted_new:
-            top = rel.split("/")[0]
-            if rel in preserve_norm or top in preserve_norm:
-                if (active_app_dir / rel).exists():
-                    skipped_preserved.append(rel)
-                    continue
-            src = staging_dir / rel
-            dst = active_app_dir / rel
+            src = app_child(staging_dir, rel)
+            dst = app_child(active_app_dir, rel)
+            if protected(path_key(rel)) and dst.exists():
+                skipped_preserved.append(rel)
+                continue
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
             copied.append(rel)
@@ -595,14 +695,14 @@ def apply_documented_upgrade(
         }
 
     if method == "side_by_side_copy_data":
-        new_app_dir = work_dir / "active-app-new"
+        new_app_dir = app_child(work_dir, "active-app-new")
         if new_app_dir.exists():
-            shutil.rmtree(new_app_dir)
+            raise ValueError("Side-by-side target directory must be new.")
         shutil.move(str(staging_dir), str(new_app_dir))
         copied_data: List[str] = []
-        for rel in preserve_norm:
-            old_data = active_app_dir / rel
-            new_data = new_app_dir / rel
+        for rel in preserve.values():
+            old_data = app_child(active_app_dir, rel)
+            new_data = app_child(new_app_dir, rel)
             if old_data.exists():
                 if new_data.exists():
                     if new_data.is_dir():
@@ -622,7 +722,6 @@ def apply_documented_upgrade(
             "copied_preserved_data": copied_data,
         }
 
-    shutil.rmtree(staging_dir, ignore_errors=True)
     raise ValueError(f"Unsupported upgrade method: {method}")
 
 
@@ -701,10 +800,18 @@ def execute_verification(
         checksum_file_override if checksum_file_override is not None else profile.get("checksum_file", "")
     )
 
+    work_dir_error = None
     if work_dir_override:
-        work_dir = Path(work_dir_override).resolve()
-        work_dir.mkdir(parents=True, exist_ok=True)
+        requested = Path(work_dir_override)
+        work_dir = requested.resolve()
         auto_created_workdir = False
+        try:
+            reject_link(requested)
+            work_dir.mkdir(parents=True, exist_ok=True)
+            if any(work_dir.iterdir()):
+                raise ValueError("Work directory must be empty; choose a new directory for each run.")
+        except (OSError, ValueError) as exc:
+            work_dir_error = str(exc)
     else:
         work_dir = Path(tempfile.mkdtemp(prefix="win-portable-upgrade-check-")).resolve()
         auto_created_workdir = True
@@ -761,7 +868,8 @@ def execute_verification(
             },
             "observed_versions": observed_versions,
             "environment": {
-                "platform": effective_platform,
+                "platform": sys.platform,
+                "simulated_platform": simulate_platform,
                 "os": platform.platform(),
                 "python": platform.python_version(),
                 "powershell": get_powershell_version() if effective_platform == "win32" else "N/A (non-Windows)",
@@ -774,7 +882,7 @@ def execute_verification(
             "isolation": {
                 "mode": isolation_mode,
                 "config": isolation_cfg,
-                "host_data_policy": "Synthetic test data only; existing installed software and real user data preserved untouched.",
+                "host_data_policy": "Synthetic test data only. Directory checks are not an OS sandbox; only run reviewed applications and profiles.",
             },
             "upgrade": {
                 "method": upgrade_method,
@@ -801,11 +909,28 @@ def execute_verification(
             result = _sanitize_obj(result, work_dir)
         return result
 
+    if work_dir_error:
+        steps.append(StepRecord("WORKDIR_PREFLIGHT", "Environment & Isolation",
+                                "Require a fresh work directory", "Empty workspace",
+                                work_dir_error, "FAIL", "WORKDIR_NOT_EMPTY_OR_INVALID"))
+        return finalize_result()
+    try:
+        if not isinstance(upgrade_cfg.get("preserve_paths", []), list):
+            raise ValueError("upgrade.preserve_paths must be a list of relative paths.")
+        preserve_paths = [normalize_relative_path(rel) for rel in preserve_paths]
+        if isolation_mode == "portable_dir":
+            rel_data = normalize_relative_path(isolation_cfg.get("relative_data_dir", "data"))
+    except (TypeError, ValueError) as exc:
+        steps.append(StepRecord("ISOLATION_PREFLIGHT", "Environment & Isolation",
+                                "Validate relative app paths", "Relative paths inside app directory",
+                                str(exc), "UNVERIFIED", "ISOLATION_UNAVAILABLE"))
+        return finalize_result()
+
     # --- STEP 1: Load official checksums (if provided) ---
     checksum_map: Dict[str, str] = {}
     if checksum_source:
         try:
-            checksum_map, resolved_cs = load_checksums(checksum_source, downloads_dir)
+            checksum_map, resolved_cs = load_checksums(checksum_source, downloads_dir / "checksums")
             steps.append(
                 StepRecord(
                     step_id="PROVENANCE_CHECKSUM_LOAD",
@@ -892,7 +1017,7 @@ def execute_verification(
                 package_abort = True
                 continue
             try:
-                downloaded = download_trusted_github_asset(src, downloads_dir)
+                downloaded = download_trusted_github_asset(src, downloads_dir / role)
                 prov.source_type = "github_release"
                 prov.resolved_path = str(downloaded)
                 resolved_zips[role] = downloaded
@@ -1048,8 +1173,18 @@ def execute_verification(
     new_zip = resolved_zips["new"]
     assert old_zip is not None and new_zip is not None
 
+    def verify_package_unchanged(role: str, path: Path) -> None:
+        actual = sha256_file(path)
+        if actual != provenance[role].actual_sha256:
+            steps.append(StepRecord(f"CHECKSUM_{role.upper()}_RECHECK", "Provenance & Checksum",
+                                    f"Recheck {role} package before extraction",
+                                    f"SHA-256 {provenance[role].actual_sha256}", f"SHA-256 {actual}",
+                                    "FAIL", "PACKAGE_CHANGED_AFTER_VERIFICATION"))
+            raise ValueError(f"{role} package changed after verification")
+
     # --- STEP 3: Safe extract old ZIP & inspect documentation ---
     try:
+        verify_package_unchanged("old", old_zip)
         old_files = safe_extract_zip(old_zip, active_app_dir, strip_single_root=strip_single_root)
         steps.append(
             StepRecord(
@@ -1118,8 +1253,7 @@ def execute_verification(
     # Resolve active isolated data directory & runtime env/args
     active_env: Dict[str, str] = {}
     if isolation_mode == "portable_dir":
-        rel_data = str(isolation_cfg.get("relative_data_dir", "data"))
-        active_data_dir = (active_app_dir / rel_data).resolve()
+        active_data_dir = active_app_dir / rel_data
         if rel_data not in preserve_paths:
             preserve_paths.append(rel_data)
     elif isolation_mode == "env_var":
@@ -1178,8 +1312,8 @@ def execute_verification(
             step_id="ISOLATION_PREFLIGHT",
             phase="Environment & Isolation",
             title="Verify test configuration & data isolation",
-            expected="Test data isolated strictly inside temporary workspace; real host user data untouched.",
-            actual=f"Isolation verified (mode={isolation_mode}, data_dir={active_data_dir}). {safe_msg}",
+            expected="Declared data path within the temporary workspace; application must be trusted.",
+            actual=f"Declared path verified (mode={isolation_mode}, data_dir={active_data_dir}). {safe_msg}",
             status="PASS",
         )
     )
@@ -1206,8 +1340,11 @@ def execute_verification(
             phase="Environment & Isolation",
             title="Verify Windows runtime environment",
             expected="Native Windows (win32) runtime available.",
-            actual=f"Confirmed Windows runtime ({platform.platform()}).",
-            status="PASS",
+            actual=(f"Test-only platform override ({effective_platform}); actual host {platform.platform()}."
+                    if simulate_platform and simulate_platform != sys.platform
+                    else f"Confirmed Windows runtime ({platform.platform()})."),
+            status="UNVERIFIED" if simulate_platform and simulate_platform != sys.platform else "PASS",
+            reason_code="SIMULATED_PLATFORM" if simulate_platform and simulate_platform != sys.platform else "",
         )
     )
 
@@ -1228,6 +1365,17 @@ def execute_verification(
         }
 
     def run_profile_cmd(cmd_key: str, app_dir: Path, data_dir: Path, env_map: Dict[str, str]) -> Dict[str, Any]:
+        def validate_paths() -> None:
+            app_child(work_dir, app_dir.relative_to(work_dir).as_posix())
+            app_child(work_dir, data_dir.relative_to(work_dir).as_posix())
+            reject_linked_tree(data_dir)
+        try:
+            validate_paths()
+        except (OSError, ValueError) as exc:
+            steps.append(StepRecord("RUNTIME_PATH_GUARD", "Environment & Isolation",
+                                    "Check runtime data path", "Workspace paths only", str(exc),
+                                    "FAIL", "ISOLATED_PATH_INVALID"))
+            return {"launch_error": str(exc), "returncode": -1, "stdout": "", "stderr": "", "argv": []}
         tpl = commands.get(cmd_key)
         if not tpl:
             return {
@@ -1238,7 +1386,16 @@ def execute_verification(
                 "argv": [],
             }
         argv = format_command_template(tpl, build_vars(app_dir, data_dir))
-        return run_app_command(argv, cwd=app_dir, extra_env=env_map, timeout_seconds=timeout_seconds)
+        result = run_app_command(argv, cwd=app_dir, extra_env=env_map, timeout_seconds=timeout_seconds)
+        try:
+            validate_paths()
+        except (OSError, ValueError) as exc:
+            steps.append(StepRecord("RUNTIME_PATH_GUARD", "Environment & Isolation",
+                                    "Recheck runtime data path", "Workspace paths only", str(exc),
+                                    "FAIL", "ISOLATED_PATH_INVALID"))
+            result["launch_error"] = str(exc)
+            result["returncode"] = -1
+        return result
 
     # --- STEP 6: Launch old version & verify version ---
     res = run_profile_cmd("version", active_app_dir, active_data_dir, active_env)
@@ -1264,7 +1421,7 @@ def execute_verification(
                 step_id="OLD_LAUNCH_AND_VERSION",
                 phase="Old Version Baseline",
                 title="Launch old version and verify reported version",
-                expected=f"Exit code 0 and output containing '{expected_old_ver}'.",
+                expected=f"Exit code 0 and exact version '{expected_old_ver}'.",
                 actual=f"Process exited with code {res['returncode']}: {res['stderr'] or res['stdout']}",
                 status="UNVERIFIED",
                 reason_code="APP_LAUNCH_FAILED",
@@ -1272,13 +1429,13 @@ def execute_verification(
             )
         )
         return finalize_result()
-    if expected_old_ver and expected_old_ver not in res["stdout"]:
+    if not version_matches(res["stdout"], expected_old_ver):
         steps.append(
             StepRecord(
                 step_id="OLD_LAUNCH_AND_VERSION",
                 phase="Old Version Baseline",
                 title="Launch old version and verify reported version",
-                expected=f"Reported version contains '{expected_old_ver}'.",
+                expected=f"Reported version equals '{expected_old_ver}'.",
                 actual=f"Reported '{res['stdout']}' (expected '{expected_old_ver}').",
                 status="FAIL",
                 reason_code="OLD_VERSION_MISMATCH",
@@ -1356,8 +1513,7 @@ def execute_verification(
     old_rec_ok = (
         not res_rec_restart["launch_error"]
         and res_rec_restart["returncode"] == 0
-        and synth_rec_1_id in res_rec_restart["stdout"]
-        and synth_rec_1_text in res_rec_restart["stdout"]
+        and record_matches(res_rec_restart["stdout"], synth_rec_1_id, synth_rec_1_text)
     )
     if not old_rec_ok:
         steps.append(
@@ -1388,7 +1544,7 @@ def execute_verification(
     old_cfg_ok = (
         not res_cfg_restart["launch_error"]
         and res_cfg_restart["returncode"] == 0
-        and synth_setting_val in res_cfg_restart["stdout"]
+        and setting_matches(res_cfg_restart["stdout"], synth_setting_key, synth_setting_val)
     )
     if not old_cfg_ok:
         steps.append(
@@ -1432,9 +1588,17 @@ def execute_verification(
         )
         return finalize_result()
 
-    if backup_dir.exists():
-        shutil.rmtree(backup_dir)
-    shutil.copytree(active_data_dir, backup_dir)
+    try:
+        app_child(work_dir, "backups/pre-upgrade-data")
+        if backup_dir.exists():
+            raise ValueError("Backup directory must be new.")
+        reject_linked_tree(active_data_dir)
+        shutil.copytree(active_data_dir, backup_dir)
+    except (OSError, ValueError) as exc:
+        steps.append(StepRecord("BACKUP_PRE_UPGRADE_DATA", "Pre-Upgrade Backup",
+                                "Create independent backup", "Fresh backup path",
+                                str(exc), "FAIL", "BACKUP_FAILED"))
+        return finalize_result()
     backup_snapshot = snapshot_directory(backup_dir)
     if backup_snapshot != pre_upgrade_snapshot:
         steps.append(
@@ -1464,6 +1628,7 @@ def execute_verification(
 
     # --- STEP 10: Apply documented upgrade to new version ---
     try:
+        verify_package_unchanged("new", new_zip)
         upgrade_info = apply_documented_upgrade(
             new_zip=new_zip,
             active_app_dir=active_app_dir,
@@ -1474,7 +1639,7 @@ def execute_verification(
         )
         upgraded_app_dir = Path(upgrade_info["target_app_dir"]).resolve()
         if isolation_mode == "portable_dir":
-            upgraded_data_dir = (upgraded_app_dir / str(isolation_cfg.get("relative_data_dir", "data"))).resolve()
+            upgraded_data_dir = app_child(upgraded_app_dir, rel_data)
         else:
             upgraded_data_dir = active_data_dir
         steps.append(
@@ -1500,6 +1665,10 @@ def execute_verification(
                 evidence={"method": upgrade_method, "error": str(exc)},
             )
         )
+        steps.append(StepRecord("ROLLBACK_AFTER_INTERRUPTED_UPGRADE", "Rollback Verification",
+                                "Restore after interrupted upgrade", "Independent rollback after incomplete application copy",
+                                "Backup retained; automatic recovery not attempted. Independent recovery remains unverified.",
+                                "UNVERIFIED", "INTERRUPTED_UPGRADE_ROLLBACK_UNVERIFIED"))
         return finalize_result()
 
     # --- STEP 11: Verify new version launches & reports expected version ---
@@ -1520,13 +1689,13 @@ def execute_verification(
         # Continue to rollback check below so user still knows if backup recovers!
     else:
         observed_versions["new"] = res_new_ver["stdout"]
-        if res_new_ver["returncode"] != 0 or (expected_new_ver and expected_new_ver not in res_new_ver["stdout"]):
+        if res_new_ver["returncode"] != 0 or (not version_matches(res_new_ver["stdout"], expected_new_ver)):
             steps.append(
                 StepRecord(
                     step_id="NEW_LAUNCH_AND_VERSION",
                     phase="Post-Upgrade Verification",
                     title="Launch new version and verify reported version",
-                    expected=f"Exit code 0 and version containing '{expected_new_ver}'.",
+                    expected=f"Exit code 0 and exact version '{expected_new_ver}'.",
                     actual=f"Exit {res_new_ver['returncode']}; reported '{res_new_ver['stdout']}' (stderr: {res_new_ver['stderr']}).",
                     status="FAIL",
                     reason_code="NEW_VERSION_MISMATCH",
@@ -1547,12 +1716,11 @@ def execute_verification(
 
         # --- STEP 12: Verify new version reads original record & setting ---
         res_new_rec = run_profile_cmd("read_records", upgraded_app_dir, upgraded_data_dir, active_env)
-        post_read_snapshot = snapshot_directory(upgraded_data_dir)
+        post_read_snapshot = snapshot_directory(upgraded_data_dir) if not res_new_rec["launch_error"] else {}
         new_rec_ok = (
             not res_new_rec["launch_error"]
             and res_new_rec["returncode"] == 0
-            and synth_rec_1_id in res_new_rec["stdout"]
-            and synth_rec_1_text in res_new_rec["stdout"]
+            and record_matches(res_new_rec["stdout"], synth_rec_1_id, synth_rec_1_text)
         )
         if not new_rec_ok:
             steps.append(
@@ -1591,7 +1759,7 @@ def execute_verification(
         new_cfg_ok = (
             not res_new_cfg["launch_error"]
             and res_new_cfg["returncode"] == 0
-            and synth_setting_val in res_new_cfg["stdout"]
+            and setting_matches(res_new_cfg["stdout"], synth_setting_key, synth_setting_val)
         )
         if not new_cfg_ok:
             steps.append(
@@ -1633,7 +1801,8 @@ def execute_verification(
             and res_new_add["returncode"] == 0
             and not res_new_read2["launch_error"]
             and res_new_read2["returncode"] == 0
-            and synth_rec_2_id in res_new_read2["stdout"]
+            and record_matches(res_new_read2["stdout"], synth_rec_2_id, synth_rec_2_text)
+            and record_matches(res_new_read2["stdout"], synth_rec_1_id, synth_rec_1_text)
         )
         if "set_new_setting" in commands and "read_new_setting" in commands:
             res_ns = run_profile_cmd("set_new_setting", upgraded_app_dir, upgraded_data_dir, active_env)
@@ -1641,7 +1810,7 @@ def execute_verification(
             new_write_ok = new_write_ok and (
                 res_ns["returncode"] == 0
                 and res_ns_read["returncode"] == 0
-                and synth_new_setting_val in res_ns_read["stdout"]
+                and setting_matches(res_ns_read["stdout"], synth_new_setting_key, synth_new_setting_val)
             )
         if not new_write_ok:
             steps.append(
@@ -1663,27 +1832,34 @@ def execute_verification(
                     phase="Post-Upgrade Verification",
                     title="Create new synthetic record / modify setting in new version",
                     expected=f"New version writes and re-reads synthetic record '{synth_rec_2_id}'.",
-                    actual=f"Confirmed new write '{synth_rec_2_id}' persisted cleanly in new version.",
+                    actual=f"Confirmed new write '{synth_rec_2_id}' and retained '{synth_rec_1_id}' in new version.",
                     status="PASS",
                 )
             )
 
     # --- STEP 14: Independent-directory rollback using pre-upgrade backup ---
     try:
+        app_child(work_dir, "rollback-old")
         if rollback_app_dir.exists():
-            shutil.rmtree(rollback_app_dir)
+            raise ValueError("Rollback directory must be new.")
+        verify_package_unchanged("old", old_zip)
         safe_extract_zip(old_zip, rollback_app_dir, strip_single_root=strip_single_root)
 
         rollback_env: Dict[str, str] = {}
         if isolation_mode == "portable_dir":
-            rel_data = str(isolation_cfg.get("relative_data_dir", "data"))
-            rollback_data_dir = (rollback_app_dir / rel_data).resolve()
+            rollback_data_dir = app_child(rollback_app_dir, rel_data)
         elif isolation_mode == "env_var":
             rollback_data_dir = (work_dir / "rollback-data").resolve()
             rollback_env[str(isolation_cfg["env_var"])] = str(rollback_data_dir)
         else:
             rollback_data_dir = (work_dir / "rollback-data").resolve()
 
+        reject_linked_tree(backup_dir)
+        if snapshot_directory(backup_dir) != backup_snapshot:
+            raise RuntimeError("Pre-upgrade backup has changed.")
+        reject_linked_tree(rollback_data_dir)
+        if not is_path_within(rollback_data_dir, rollback_app_dir if isolation_mode == "portable_dir" else work_dir):
+            raise ValueError("Rollback data directory escapes its workspace.")
         if rollback_data_dir.exists():
             shutil.rmtree(rollback_data_dir)
         shutil.copytree(backup_dir, rollback_data_dir)
@@ -1734,13 +1910,13 @@ def execute_verification(
         return finalize_result()
 
     observed_versions["rollback"] = res_rb_ver["stdout"]
-    if expected_old_ver and expected_old_ver not in res_rb_ver["stdout"]:
+    if not version_matches(res_rb_ver["stdout"], expected_old_ver):
         steps.append(
             StepRecord(
                 step_id="ROLLBACK_LAUNCH_AND_VERSION",
                 phase="Rollback Verification",
                 title="Verify rolled-back old version launches and reports old version",
-                expected=f"Reported version contains '{expected_old_ver}'.",
+                expected=f"Reported version equals '{expected_old_ver}'.",
                 actual=f"Reported '{res_rb_ver['stdout']}' (expected '{expected_old_ver}').",
                 status="FAIL",
                 reason_code="ROLLBACK_VERSION_MISMATCH",
@@ -1762,10 +1938,9 @@ def execute_verification(
     res_rb_rec = run_profile_cmd("read_records", rollback_app_dir, rollback_data_dir, rollback_env)
     rb_has_rec1 = (
         res_rb_rec["returncode"] == 0
-        and synth_rec_1_id in res_rb_rec["stdout"]
-        and synth_rec_1_text in res_rb_rec["stdout"]
+        and record_matches(res_rb_rec["stdout"], synth_rec_1_id, synth_rec_1_text)
     )
-    rb_leaks_rec2 = synth_rec_2_id in res_rb_rec["stdout"]
+    rb_leaks_rec2 = not record_absent(res_rb_rec["stdout"], synth_rec_2_id)
     if not rb_has_rec1 or rb_leaks_rec2:
         steps.append(
             StepRecord(
@@ -1792,7 +1967,7 @@ def execute_verification(
         )
 
     res_rb_cfg = run_profile_cmd("read_setting", rollback_app_dir, rollback_data_dir, rollback_env)
-    rb_cfg_ok = res_rb_cfg["returncode"] == 0 and synth_setting_val in res_rb_cfg["stdout"]
+    rb_cfg_ok = res_rb_cfg["returncode"] == 0 and setting_matches(res_rb_cfg["stdout"], synth_setting_key, synth_setting_val)
     if not rb_cfg_ok:
         steps.append(
             StepRecord(
