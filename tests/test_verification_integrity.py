@@ -170,20 +170,43 @@ class TestVerificationIntegrity(unittest.TestCase):
         self.assertEqual(result["observed_versions"]["old"], "1.0.0")
 
     def test_package_recheck_before_use(self):
-        p = self.profile()
-        original = engine.sha256_file
-        count = 0
-        def digest(path):
-            nonlocal count
-            if Path(path) == self.old:
-                count += 1
-                if count > 1:
-                    return "0" * 64
-            return original(path)
-        with patch.object(engine, "sha256_file", side_effect=digest):
-            result = self.execute(p)
-        self.assertEqual(result["verdict"], "FAIL")
-        self.assertIn("PACKAGE_CHANGED_AFTER_VERIFICATION", [s["reason_code"] for s in result["steps"]])
+        # Mutate only the generated ZIP *after* the initial digest, and let
+        # production hashing read the changed bytes on recheck. Physical file
+        # identity is needed on Windows because tempfile paths can use short
+        # names or other aliases while the engine resolves the package path.
+        for package, change_after, reason_step in (
+            ("old", 1, "CHECKSUM_OLD_RECHECK"),
+            ("new", 1, "CHECKSUM_NEW_RECHECK"),
+            ("old", 2, "CHECKSUM_OLD_RECHECK"),  # independent rollback extraction
+        ):
+            with self.subTest(package=package, change_after=change_after):
+                p = self.profile()
+                target = self.old if package == "old" else self.new
+                expected = engine.sha256_file(target)
+                original = engine.sha256_file
+                count = 0
+                changed = []
+                def digest(path):
+                    nonlocal count
+                    result = original(path)
+                    if Path(path).samefile(target):
+                        count += 1
+                        if count == change_after:
+                            with zipfile.ZipFile(target, "a") as archive:
+                                archive.writestr("Notes/late-change.txt", "Synthetic local package change")
+                            changed.append(True)
+                    return result
+                with patch.object(engine, "sha256_file", side_effect=digest):
+                    result = self.execute(p, path=f"run-{package}-{change_after}",
+                                          **{f"{package}_sha256_override": expected})
+                self.assertEqual(changed, [True], "Fixture did not modify the intended package")
+                self.assertGreaterEqual(count, change_after + 1, "Expected another real digest before extraction")
+                self.assertNotEqual(original(target), expected)
+                self.assertEqual(result["verdict"], "FAIL")
+                steps = {s["step_id"]: s for s in result["steps"]}
+                self.assertEqual(steps[f"CHECKSUM_{package.upper()}_VERIFY"]["status"], "PASS")
+                self.assertEqual(steps[reason_step]["reason_code"], "PACKAGE_CHANGED_AFTER_VERIFICATION")
+                self.assertEqual(steps[reason_step]["status"], "FAIL")
 
     def test_workdir_not_reusable(self):
         p = self.profile()
