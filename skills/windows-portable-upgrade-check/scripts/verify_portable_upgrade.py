@@ -132,7 +132,7 @@ def download_trusted_github_asset(url: str, dest_dir: Path) -> Path:
     opener = urllib.request.build_opener(_TrustedGitHubRedirectHandler())
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "windows-portable-upgrade-check-skill/0.1.0"},
+        headers={"User-Agent": "windows-portable-upgrade-check-skill/0.1.1"},
     )
     with opener.open(req, timeout=60) as resp, target.open("wb") as out:
         shutil.copyfileobj(resp, out)

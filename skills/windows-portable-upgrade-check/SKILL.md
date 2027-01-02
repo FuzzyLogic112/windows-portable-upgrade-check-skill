@@ -2,6 +2,8 @@
 name: windows-portable-upgrade-check
 description: Use when verifying whether a Windows portable ZIP app preserves user data and settings across an old-to-new release upgrade and whether rolling back from a pre-upgrade backup restores the old version cleanly, or when validating Windows 免安装/绿色版 ZIP 升级兼容性与备份回滚验收.
 license: MIT
+metadata:
+  version: "0.1.1"
 compatibility: Windows 10/11 with PowerShell 5.1+ and Python 3.9+ for bundled helper scripts; marks native Windows execution steps UNVERIFIED on non-Windows hosts instead of fabricating pass results.
 ---
 
