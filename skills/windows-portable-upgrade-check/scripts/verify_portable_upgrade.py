@@ -47,8 +47,12 @@ SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 UNISOLATABLE_DOC_PATTERNS = [
     re.compile(r"cannot\s+be\s+isolated", re.IGNORECASE),
     re.compile(r"no\s+isolation\s+(flag|mode|override|support)", re.IGNORECASE),
+    re.compile(r"no\s+longer\s+supports?\s+(portable|isolation|--data-dir)", re.IGNORECASE),
+    re.compile(r"(removed|dropped|disabled)\s+(portable|isolation)\s*(mode|support|directory|override|flag)?", re.IGNORECASE),
+    re.compile(r"portable\s+(mode|directory|isolation)\s+(is\s+)?(not\s+supported|unsupported|removed|disabled)", re.IGNORECASE),
     re.compile(r"hardcoded\s+to\s+%?(APPDATA|LOCALAPPDATA|PROGRAMDATA)%?", re.IGNORECASE),
-    re.compile(r"无法隔离|不支持隔离|固定写入\s*%?(APPDATA|LOCALAPPDATA)%?", re.IGNORECASE),
+    re.compile(r"always\s+(writes?|stores?|saves?)\s+(to\s+)?%?(APPDATA|LOCALAPPDATA|PROGRAMDATA|HKCU|registry)%?", re.IGNORECASE),
+    re.compile(r"无法隔离|不支持隔离|取消(?:了)?(?:便携|隔离)|移除(?:了)?(?:便携|隔离)|不再支持(?:便携|隔离)|不支持便携(?:模式|目录)|固定写入\s*%?(APPDATA|LOCALAPPDATA|PROGRAMDATA)%?", re.IGNORECASE),
 ]
 
 @dataclasses.dataclass
@@ -263,6 +267,17 @@ def is_path_within(candidate: Path, parent: Path) -> bool:
         return False
 
 
+def _is_windows_reserved_name(part: str) -> bool:
+    if hasattr(os.path, "isreserved") and os.name == "nt":
+        return os.path.isreserved(part)
+    stem = part.split(".", 1)[0].upper()
+    return stem in {
+        "CON", "PRN", "AUX", "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+
+
 def normalize_relative_path(value: str) -> str:
     """Return a portable path relative to app root; reject path escapes and ambiguous names."""
     if not isinstance(value, str) or not value:
@@ -275,7 +290,7 @@ def normalize_relative_path(value: str) -> str:
     )):
         raise ValueError(f"Expected a relative app path with no traversal: {value!r}")
     parts = [part for part in parts if part not in {"", "."}]
-    if not parts or any(part.endswith((".", " ")) or PureWindowsPath(part).is_reserved() for part in parts):
+    if not parts or any(part.endswith((".", " ")) or _is_windows_reserved_name(part) for part in parts):
         raise ValueError(f"Ambiguous or empty app path: {value!r}")
     return "/".join(parts)
 
@@ -436,6 +451,7 @@ def inspect_docs_in_dir(app_dir: Path, extra_doc_paths: Sequence[str] = ()) -> D
                         seen.add(key)
 
     excerpts: Dict[str, str] = {}
+    full_texts: Dict[str, str] = {}
     unisolatable_hits: List[str] = []
     hints: Dict[str, List[str]] = {
         "launch_mentions": [],
@@ -450,6 +466,7 @@ def inspect_docs_in_dir(app_dir: Path, extra_doc_paths: Sequence[str] = ()) -> D
         if app_dir.is_dir() and is_path_within(doc, app_dir):
             rel = doc.relative_to(app_dir).as_posix()
         excerpts[rel] = text[:1200]
+        full_texts[rel] = text
         for line in text.splitlines():
             stripped = line.strip()
             if not stripped:
@@ -475,7 +492,212 @@ def inspect_docs_in_dir(app_dir: Path, extra_doc_paths: Sequence[str] = ()) -> D
         "files_inspected": list(excerpts.keys()),
         "unisolatable_hits": sorted(set(unisolatable_hits)),
         "hints": hints,
+        "_combined_lower": "\n".join(full_texts.values()).lower(),
     }
+
+
+def _public_doc_summary(doc_info: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: v for k, v in doc_info.items() if not k.startswith("_")}
+
+
+def verify_new_package_isolation(
+    staged_new_dir: Path,
+    new_doc_info: Dict[str, Any],
+    isolation_mode: str,
+    isolation_cfg: Dict[str, Any],
+    commands: Dict[str, Any],
+) -> Tuple[bool, str]:
+    """Verify the new release package's own docs and layout still support the configured isolation mode."""
+    if new_doc_info.get("unisolatable_hits"):
+        return (
+            False,
+            "New package documentation explicitly declares isolation unsupported: "
+            + "; ".join(new_doc_info["unisolatable_hits"]),
+        )
+    if not new_doc_info.get("files_inspected"):
+        return (
+            False,
+            "New package contains no documentation files to confirm data isolation before launch.",
+        )
+    combined_low = str(new_doc_info.get("_combined_lower", ""))
+    iso_mentions = new_doc_info.get("hints", {}).get("isolation_mentions", [])
+
+    if isolation_mode == "portable_dir":
+        rel_data = normalize_relative_path(str(isolation_cfg.get("relative_data_dir", "data")))
+        candidate = app_child(staged_new_dir, rel_data)
+        if candidate.exists() and not candidate.is_dir():
+            return (
+                False,
+                f"New package replaces configured relative_data_dir '{rel_data}' with a non-directory file.",
+            )
+        if not iso_mentions:
+            return (
+                False,
+                f"New package documentation does not confirm portable directory isolation (mode='portable_dir', relative_data_dir='{rel_data}').",
+            )
+        return True, f"New package docs confirm portable directory isolation (relative_data_dir='{rel_data}')."
+
+    if isolation_mode == "env_var":
+        env_var_name = str(isolation_cfg.get("env_var", "")).strip()
+        if not env_var_name:
+            return False, "Missing isolation.env_var in current isolation configuration."
+        if env_var_name.lower() not in combined_low:
+            return (
+                False,
+                f"New package documentation does not confirm support for configured isolation env_var '{env_var_name}'.",
+            )
+        return True, f"New package docs confirm env_var isolation via '{env_var_name}'."
+
+    if isolation_mode == "cli_flag":
+        data_cmds = [
+            k for k in (
+                "create_record_1", "read_records", "set_setting", "read_setting",
+                "create_record_2", "set_new_setting", "read_new_setting",
+            )
+            if k in commands
+        ]
+        if not data_cmds or any(
+            not any("{data_dir}" in str(tok) for tok in commands[k])
+            for k in data_cmds
+        ):
+            return (
+                False,
+                "Current cli_flag isolation configuration does not pass '{data_dir}' to all data/config commands.",
+            )
+        cli_flags_found: List[str] = []
+        explicit_flag = str(isolation_cfg.get("cli_flag") or isolation_cfg.get("flag") or "").strip()
+        if explicit_flag:
+            cli_flags_found.append(explicit_flag)
+        for k in data_cmds:
+            argv = list(commands[k])
+            for idx, tok in enumerate(argv):
+                if "{data_dir}" in str(tok):
+                    if "=" in str(tok) and str(tok).startswith("-"):
+                        cli_flags_found.append(str(tok).split("=", 1)[0])
+                    elif idx > 0 and str(argv[idx - 1]).startswith("-"):
+                        cli_flags_found.append(str(argv[idx - 1]))
+        if cli_flags_found:
+            if not any(flag.lower() in combined_low for flag in set(cli_flags_found)):
+                return (
+                    False,
+                    f"New package documentation does not confirm support for CLI isolation flag(s) {sorted(set(cli_flags_found))}.",
+                )
+        elif not iso_mentions:
+            return (
+                False,
+                "New package documentation does not confirm CLI data-directory isolation.",
+            )
+        return True, "New package docs and command templates confirm cli_flag isolation."
+
+    return False, f"Cannot confirm isolation for mode '{isolation_mode}'."
+
+
+def validate_profile_parameters(profile: Any) -> List[Dict[str, str]]:
+    """Validate profile JSON fields and return descriptive errors with field names and expected formats."""
+    errors: List[Dict[str, str]] = []
+
+    def add_err(field: str, val: Any, expected_fmt: str) -> None:
+        errors.append(
+            {
+                "field": field,
+                "invalid_value": repr(val),
+                "expected_format": expected_fmt,
+                "message": f"Invalid profile parameter '{field}' (got {val!r}); expected {expected_fmt}.",
+            }
+        )
+
+    if not isinstance(profile, dict):
+        add_err("profile", type(profile).__name__, "JSON object ({...})")
+        return errors
+
+    if "app_name" in profile and (not isinstance(profile["app_name"], str) or not profile["app_name"].strip()):
+        add_err("app_name", profile["app_name"], "non-empty string")
+
+    for ver_key in ("old_version", "new_version"):
+        if ver_key not in profile or not isinstance(profile[ver_key], str) or not profile[ver_key].strip():
+            add_err(ver_key, profile.get(ver_key), "non-empty version string (e.g. '1.0.0')")
+
+    for str_opt in ("old_zip", "new_zip", "checksum_file"):
+        if str_opt in profile and profile[str_opt] is not None and not isinstance(profile[str_opt], str):
+            add_err(str_opt, profile[str_opt], "string file path or trusted HTTPS GitHub Release URL")
+
+    for sha_key in ("old_sha256", "new_sha256"):
+        if sha_key in profile and profile[sha_key] not in (None, ""):
+            val = profile[sha_key]
+            if not isinstance(val, str) or not SHA256_HEX_RE.match(val.strip()):
+                add_err(sha_key, val, "64-character hexadecimal SHA-256 string")
+
+    if "strip_single_root" in profile and not isinstance(profile["strip_single_root"], bool):
+        add_err("strip_single_root", profile["strip_single_root"], "boolean (true or false)")
+
+    if "timeout_seconds" in profile:
+        ts = profile["timeout_seconds"]
+        if isinstance(ts, bool) or not isinstance(ts, int) or ts <= 0:
+            add_err("timeout_seconds", ts, "positive integer in seconds (e.g. 30)")
+
+    if "doc_paths" in profile:
+        dp = profile["doc_paths"]
+        if not isinstance(dp, list) or any(not isinstance(x, str) or not x.strip() for x in dp):
+            add_err("doc_paths", dp, "array of non-empty file path strings")
+
+    if "isolation" not in profile or not isinstance(profile["isolation"], dict):
+        add_err(
+            "isolation",
+            profile.get("isolation"),
+            "JSON object (e.g. {\"mode\": \"portable_dir\", \"relative_data_dir\": \"data\"})",
+        )
+    else:
+        iso = profile["isolation"]
+        if "mode" in iso and (not isinstance(iso["mode"], str) or not iso["mode"].strip()):
+            add_err("isolation.mode", iso["mode"], "non-empty string ('portable_dir', 'env_var', 'cli_flag', or 'unisolatable')")
+        if "relative_data_dir" in iso and not isinstance(iso["relative_data_dir"], str):
+            add_err("isolation.relative_data_dir", iso["relative_data_dir"], "relative directory path string (e.g. 'data')")
+        if "env_var" in iso and not isinstance(iso["env_var"], str):
+            add_err("isolation.env_var", iso["env_var"], "environment variable name string (e.g. 'PORTABLE_NOTES_DATA_DIR')")
+
+    if "upgrade" in profile:
+        upg = profile["upgrade"]
+        if not isinstance(upg, dict):
+            add_err("upgrade", upg, "JSON object with 'method' and optional 'preserve_paths'")
+        else:
+            valid_methods = {"replace_app_keep_data", "overlay_extract", "side_by_side_copy_data"}
+            if "method" in upg and (not isinstance(upg["method"], str) or upg["method"] not in valid_methods):
+                add_err(
+                    "upgrade.method",
+                    upg["method"],
+                    "one of: 'replace_app_keep_data', 'overlay_extract', 'side_by_side_copy_data'",
+                )
+            if "preserve_paths" in upg:
+                pp = upg["preserve_paths"]
+                if not isinstance(pp, list) or any(not isinstance(x, str) for x in pp):
+                    add_err("upgrade.preserve_paths", pp, "array of relative path strings (e.g. ['data'])")
+
+    if "synthetic_data" in profile:
+        sd = profile["synthetic_data"]
+        if not isinstance(sd, dict):
+            add_err("synthetic_data", sd, "JSON object of synthetic test strings")
+        else:
+            for sk, sv in sd.items():
+                if not isinstance(sv, str) or not sv.strip():
+                    add_err(f"synthetic_data.{sk}", sv, "non-empty string")
+
+    cmds = profile.get("commands")
+    if not isinstance(cmds, dict) or not cmds:
+        add_err("commands", cmds, "non-empty JSON object mapping command names to string argument arrays")
+    else:
+        required_cmds = ("version", "create_record_1", "read_records", "set_setting", "read_setting", "create_record_2")
+        for req_k in required_cmds:
+            if req_k not in cmds:
+                add_err(f"commands.{req_k}", None, "non-empty array of command argument strings")
+        for ck, cv in cmds.items():
+            if not isinstance(cv, list) or not cv or any(not isinstance(tok, str) or not tok for tok in cv):
+                add_err(
+                    f"commands.{ck}",
+                    cv,
+                    "non-empty array of non-empty strings (e.g. ['{app_dir}\\\\App.exe', '--version'])",
+                )
+
+    return errors
 
 
 def get_powershell_version() -> str:
@@ -627,6 +849,7 @@ def apply_documented_upgrade(
     method: str,
     preserve_rel_paths: Sequence[str],
     strip_single_root: bool = True,
+    pre_staged: Optional[Tuple[Path, List[str]]] = None,
 ) -> Dict[str, Any]:
     """Upgrade portable app according to documented method while preserving isolated data."""
     preserve = {}
@@ -641,10 +864,13 @@ def apply_documented_upgrade(
     reject_linked_tree(active_app_dir)
     for rel in preserve.values():
         app_child(active_app_dir, rel)
-    staging_dir = app_child(work_dir, "_upgrade_staging")
-    if staging_dir.exists():
-        raise ValueError("Upgrade staging directory must be new.")
-    extracted_new = safe_extract_zip(new_zip, staging_dir, strip_single_root=strip_single_root)
+    if pre_staged is not None:
+        staging_dir, extracted_new = pre_staged
+    else:
+        staging_dir = app_child(work_dir, "_upgrade_staging")
+        if staging_dir.exists():
+            raise ValueError("Upgrade staging directory must be new.")
+        extracted_new = safe_extract_zip(new_zip, staging_dir, strip_single_root=strip_single_root)
 
     def protected(key: Tuple[str, ...]) -> bool:
         return any(key[:len(parent)] == parent for parent in preserve)
@@ -789,15 +1015,20 @@ def execute_verification(
     sanitize_paths: bool = False,
 ) -> Dict[str, Any]:
     effective_platform = simulate_platform or sys.platform
-    app_name = profile.get("app_name", "Unknown Portable App")
-    expected_old_ver = str(profile.get("old_version", ""))
-    expected_new_ver = str(profile.get("new_version", ""))
-    strip_single_root = bool(profile.get("strip_single_root", True))
+    profile_errors = validate_profile_parameters(profile)
+    safe_profile: Dict[str, Any] = profile if isinstance(profile, dict) else {}
 
-    old_source = old_zip_override if old_zip_override is not None else profile.get("old_zip", "")
-    new_source = new_zip_override if new_zip_override is not None else profile.get("new_zip", "")
+    raw_app_name = safe_profile.get("app_name", "Unknown Portable App")
+    app_name = raw_app_name if isinstance(raw_app_name, str) and raw_app_name.strip() else "Unknown Portable App"
+    expected_old_ver = str(safe_profile.get("old_version", "")) if isinstance(safe_profile.get("old_version"), str) else ""
+    expected_new_ver = str(safe_profile.get("new_version", "")) if isinstance(safe_profile.get("new_version"), str) else ""
+    raw_strip = safe_profile.get("strip_single_root", True)
+    strip_single_root = raw_strip if isinstance(raw_strip, bool) else True
+
+    old_source = old_zip_override if old_zip_override is not None else safe_profile.get("old_zip", "")
+    new_source = new_zip_override if new_zip_override is not None else safe_profile.get("new_zip", "")
     checksum_source = (
-        checksum_file_override if checksum_file_override is not None else profile.get("checksum_file", "")
+        checksum_file_override if checksum_file_override is not None else safe_profile.get("checksum_file", "")
     )
 
     work_dir_error = None
@@ -836,15 +1067,25 @@ def execute_verification(
         "unisolatable_hits": [],
         "hints": {},
     }
-    isolation_cfg = profile.get("isolation", {})
-    isolation_mode = str(isolation_cfg.get("mode", "unknown")).lower()
-    upgrade_cfg = profile.get("upgrade", {})
+    new_doc_inspection: Dict[str, Any] = {
+        "files_inspected": [],
+        "unisolatable_hits": [],
+        "hints": {},
+    }
+    raw_iso = safe_profile.get("isolation")
+    isolation_cfg: Dict[str, Any] = raw_iso if isinstance(raw_iso, dict) else {}
+    isolation_mode = str(isolation_cfg.get("mode", "unknown")).lower() if isinstance(isolation_cfg.get("mode", "unknown"), str) else "unknown"
+    raw_upg = safe_profile.get("upgrade")
+    upgrade_cfg: Dict[str, Any] = raw_upg if isinstance(raw_upg, dict) else {}
     upgrade_method = str(upgrade_cfg.get("method", "replace_app_keep_data"))
-    preserve_paths = list(upgrade_cfg.get("preserve_paths", []))
-    timeout_seconds = int(profile.get("timeout_seconds", 30))
+    raw_pp = upgrade_cfg.get("preserve_paths", [])
+    preserve_paths = [x for x in raw_pp if isinstance(x, str)] if isinstance(raw_pp, list) else []
+    raw_ts = safe_profile.get("timeout_seconds", 30)
+    timeout_seconds = raw_ts if (isinstance(raw_ts, int) and not isinstance(raw_ts, bool) and raw_ts > 0) else 30
 
     # Synthetic test data (always synthetic; never uses real host user data)
-    synth = profile.get("synthetic_data", {})
+    raw_synth = safe_profile.get("synthetic_data")
+    synth: Dict[str, Any] = raw_synth if isinstance(raw_synth, dict) else {}
     synth_rec_1_id = str(synth.get("record_1_id", "SYNTH-REC-001"))
     synth_rec_1_text = str(synth.get("record_1_text", "Synthetic pre-upgrade verification record"))
     synth_rec_2_id = str(synth.get("record_2_id", "SYNTH-REC-002"))
@@ -892,7 +1133,8 @@ def execute_verification(
                 "old": dataclasses.asdict(provenance["old"]),
                 "new": dataclasses.asdict(provenance["new"]),
             },
-            "documentation": doc_inspection,
+            "documentation": _public_doc_summary(doc_inspection),
+            "new_documentation": _public_doc_summary(new_doc_inspection),
             "synthetic_data": {
                 "record_1_id": synth_rec_1_id,
                 "record_1_text": synth_rec_1_text,
@@ -913,6 +1155,25 @@ def execute_verification(
         steps.append(StepRecord("WORKDIR_PREFLIGHT", "Environment & Isolation",
                                 "Require a fresh work directory", "Empty workspace",
                                 work_dir_error, "FAIL", "WORKDIR_NOT_EMPTY_OR_INVALID"))
+        return finalize_result()
+
+    if profile_errors:
+        fields_str = ", ".join(
+            f"{err['field']} (expected {err['expected_format']}, got {err['invalid_value']})"
+            for err in profile_errors
+        )
+        steps.append(
+            StepRecord(
+                step_id="PROFILE_VALIDATION",
+                phase="Configuration & Profile",
+                title="Validate verification profile parameters",
+                expected="All profile parameters conform to documented types and formats.",
+                actual=f"Invalid profile parameter(s): {fields_str}",
+                status="FAIL",
+                reason_code="INVALID_PROFILE_PARAMETER",
+                evidence={"invalid_parameters": profile_errors},
+            )
+        )
         return finalize_result()
     try:
         if not isinstance(upgrade_cfg.get("preserve_paths", []), list):
@@ -1626,32 +1887,16 @@ def execute_verification(
         )
     )
 
-    # --- STEP 10: Apply documented upgrade to new version ---
+    # --- STEP 10: Stage new ZIP, inspect new package docs & isolation BEFORE upgrade/launch ---
+    skip_new_execution = False
+    upgraded_app_dir = active_app_dir
+    upgraded_data_dir = active_data_dir
     try:
         verify_package_unchanged("new", new_zip)
-        upgrade_info = apply_documented_upgrade(
-            new_zip=new_zip,
-            active_app_dir=active_app_dir,
-            work_dir=work_dir,
-            method=upgrade_method,
-            preserve_rel_paths=preserve_paths,
-            strip_single_root=strip_single_root,
-        )
-        upgraded_app_dir = Path(upgrade_info["target_app_dir"]).resolve()
-        if isolation_mode == "portable_dir":
-            upgraded_data_dir = app_child(upgraded_app_dir, rel_data)
-        else:
-            upgraded_data_dir = active_data_dir
-        steps.append(
-            StepRecord(
-                step_id="UPGRADE_APPLY",
-                phase="Upgrade Execution",
-                title=f"Upgrade portable app using documented method ({upgrade_method})",
-                expected="New release ZIP applied according to project docs while preserving isolated data.",
-                actual=f"Applied {len(upgrade_info.get('copied_files', []))} new file(s) via '{upgrade_method}'.",
-                status="PASS",
-            )
-        )
+        staging_dir = app_child(work_dir, "_upgrade_staging")
+        if staging_dir.exists():
+            raise ValueError("Upgrade staging directory must be new.")
+        extracted_new = safe_extract_zip(new_zip, staging_dir, strip_single_root=strip_single_root)
     except Exception as exc:
         steps.append(
             StepRecord(
@@ -1659,183 +1904,348 @@ def execute_verification(
                 phase="Upgrade Execution",
                 title=f"Upgrade portable app using documented method ({upgrade_method})",
                 expected="New release ZIP extracts safely and upgrades app.",
-                actual=f"Upgrade failed: {exc}",
+                actual=f"Upgrade staging failed: {exc}",
                 status="FAIL",
                 reason_code="UPGRADE_APPLY_FAILED",
                 evidence={"method": upgrade_method, "error": str(exc)},
             )
         )
-        steps.append(StepRecord("ROLLBACK_AFTER_INTERRUPTED_UPGRADE", "Rollback Verification",
-                                "Restore after interrupted upgrade", "Independent rollback after incomplete application copy",
-                                "Backup retained; automatic recovery not attempted. Independent recovery remains unverified.",
-                                "UNVERIFIED", "INTERRUPTED_UPGRADE_ROLLBACK_UNVERIFIED"))
         return finalize_result()
 
-    # --- STEP 11: Verify new version launches & reports expected version ---
-    res_new_ver = run_profile_cmd("version", upgraded_app_dir, upgraded_data_dir, active_env)
-    if res_new_ver["launch_error"]:
+    new_doc_inspection = inspect_docs_in_dir(staging_dir)
+    new_iso_ok, new_iso_msg = verify_new_package_isolation(
+        staged_new_dir=staging_dir,
+        new_doc_info=new_doc_inspection,
+        isolation_mode=isolation_mode,
+        isolation_cfg=isolation_cfg,
+        commands=commands,
+    )
+    if not new_iso_ok:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        skip_new_execution = True
         steps.append(
             StepRecord(
-                step_id="NEW_LAUNCH_AND_VERSION",
+                step_id="NEW_ISOLATION_CHECK",
                 phase="Post-Upgrade Verification",
-                title="Launch new version and verify reported version",
-                expected=f"Upgraded app launches cleanly and reports version '{expected_new_ver}'.",
-                actual=f"Unable to launch upgraded app: {res_new_ver['launch_error']}",
+                title="Inspect new package documentation and verify current isolation configuration before launching new version",
+                expected=f"New package docs confirm support for current isolation mode '{isolation_mode}' without unisolatable host storage.",
+                actual=f"Skipped new version execution: {new_iso_msg}",
                 status="UNVERIFIED",
-                reason_code="APP_LAUNCH_FAILED",
-                evidence=res_new_ver,
+                reason_code="NEW_ISOLATION_UNVERIFIED",
+                evidence={
+                    "isolation_mode": isolation_mode,
+                    "isolation_config": isolation_cfg,
+                    "new_documentation": _public_doc_summary(new_doc_inspection),
+                },
             )
         )
-        # Continue to rollback check below so user still knows if backup recovers!
     else:
-        observed_versions["new"] = res_new_ver["stdout"]
-        if res_new_ver["returncode"] != 0 or (not version_matches(res_new_ver["stdout"], expected_new_ver)):
+        steps.append(
+            StepRecord(
+                step_id="NEW_ISOLATION_CHECK",
+                phase="Post-Upgrade Verification",
+                title="Inspect new package documentation and verify current isolation configuration before launching new version",
+                expected=f"New package docs confirm support for current isolation mode '{isolation_mode}'.",
+                actual=new_iso_msg,
+                status="PASS",
+            )
+        )
+        try:
+            upgrade_info = apply_documented_upgrade(
+                new_zip=new_zip,
+                active_app_dir=active_app_dir,
+                work_dir=work_dir,
+                method=upgrade_method,
+                preserve_rel_paths=preserve_paths,
+                strip_single_root=strip_single_root,
+                pre_staged=(staging_dir, extracted_new),
+            )
+            upgraded_app_dir = Path(upgrade_info["target_app_dir"]).resolve()
+            if isolation_mode == "portable_dir":
+                upgraded_data_dir = app_child(upgraded_app_dir, rel_data)
+            else:
+                upgraded_data_dir = active_data_dir
+            steps.append(
+                StepRecord(
+                    step_id="UPGRADE_APPLY",
+                    phase="Upgrade Execution",
+                    title=f"Upgrade portable app using documented method ({upgrade_method})",
+                    expected="New release ZIP applied according to project docs while preserving isolated data.",
+                    actual=f"Applied {len(upgrade_info.get('copied_files', []))} new file(s) via '{upgrade_method}'.",
+                    status="PASS",
+                )
+            )
+        except Exception as exc:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            steps.append(
+                StepRecord(
+                    step_id="UPGRADE_APPLY",
+                    phase="Upgrade Execution",
+                    title=f"Upgrade portable app using documented method ({upgrade_method})",
+                    expected="New release ZIP extracts safely and upgrades app.",
+                    actual=f"Upgrade failed: {exc}",
+                    status="FAIL",
+                    reason_code="UPGRADE_APPLY_FAILED",
+                    evidence={"method": upgrade_method, "error": str(exc)},
+                )
+            )
+            steps.append(StepRecord("ROLLBACK_AFTER_INTERRUPTED_UPGRADE", "Rollback Verification",
+                                    "Restore after interrupted upgrade", "Independent rollback after incomplete application copy",
+                                    "Backup retained; automatic recovery not attempted. Independent recovery remains unverified.",
+                                    "UNVERIFIED", "INTERRUPTED_UPGRADE_ROLLBACK_UNVERIFIED"))
+            return finalize_result()
+
+    # --- STEP 11: Verify new version launches & reports expected version ---
+    if not skip_new_execution:
+        res_new_ver = run_profile_cmd("version", upgraded_app_dir, upgraded_data_dir, active_env)
+        if res_new_ver["launch_error"]:
             steps.append(
                 StepRecord(
                     step_id="NEW_LAUNCH_AND_VERSION",
                     phase="Post-Upgrade Verification",
                     title="Launch new version and verify reported version",
-                    expected=f"Exit code 0 and exact version '{expected_new_ver}'.",
-                    actual=f"Exit {res_new_ver['returncode']}; reported '{res_new_ver['stdout']}' (stderr: {res_new_ver['stderr']}).",
-                    status="FAIL",
-                    reason_code="NEW_VERSION_MISMATCH",
+                    expected=f"Upgraded app launches cleanly and reports version '{expected_new_ver}'.",
+                    actual=f"Unable to launch upgraded app: {res_new_ver['launch_error']}",
+                    status="UNVERIFIED",
+                    reason_code="APP_LAUNCH_FAILED",
                     evidence=res_new_ver,
                 )
             )
+            # Continue to rollback check below so user still knows if backup recovers!
         else:
-            steps.append(
-                StepRecord(
-                    step_id="NEW_LAUNCH_AND_VERSION",
-                    phase="Post-Upgrade Verification",
-                    title="Launch new version and verify reported version",
-                    expected=f"Exit code 0 and version '{expected_new_ver}'.",
-                    actual=f"Exit code 0; reported '{res_new_ver['stdout']}'.",
-                    status="PASS",
+            observed_versions["new"] = res_new_ver["stdout"]
+            if res_new_ver["returncode"] != 0 or (not version_matches(res_new_ver["stdout"], expected_new_ver)):
+                steps.append(
+                    StepRecord(
+                        step_id="NEW_LAUNCH_AND_VERSION",
+                        phase="Post-Upgrade Verification",
+                        title="Launch new version and verify reported version",
+                        expected=f"Exit code 0 and exact version '{expected_new_ver}'.",
+                        actual=f"Exit {res_new_ver['returncode']}; reported '{res_new_ver['stdout']}' (stderr: {res_new_ver['stderr']}).",
+                        status="FAIL",
+                        reason_code="NEW_VERSION_MISMATCH",
+                        evidence=res_new_ver,
+                    )
+                )
+            else:
+                steps.append(
+                    StepRecord(
+                        step_id="NEW_LAUNCH_AND_VERSION",
+                        phase="Post-Upgrade Verification",
+                        title="Launch new version and verify reported version",
+                        expected=f"Exit code 0 and version '{expected_new_ver}'.",
+                        actual=f"Exit code 0; reported '{res_new_ver['stdout']}'.",
+                        status="PASS",
+                    )
+                )
+
+            # --- STEP 12: Verify new version reads original record & setting ---
+            res_new_rec = run_profile_cmd("read_records", upgraded_app_dir, upgraded_data_dir, active_env)
+            post_read_snapshot = snapshot_directory(upgraded_data_dir) if not res_new_rec["launch_error"] else {}
+            new_rec_ok = (
+                not res_new_rec["launch_error"]
+                and res_new_rec["returncode"] == 0
+                and record_matches(res_new_rec["stdout"], synth_rec_1_id, synth_rec_1_text)
+            )
+            if not new_rec_ok:
+                steps.append(
+                    StepRecord(
+                        step_id="NEW_VERIFY_OLD_RECORD",
+                        phase="Post-Upgrade Verification",
+                        title="Verify new version reads pre-upgrade synthetic record",
+                        expected=f"New version reads back pre-upgrade record '{synth_rec_1_id}' ('{synth_rec_1_text}').",
+                        actual=(
+                            f"Old synthetic record '{synth_rec_1_id}' NOT found after upgrade! "
+                            f"Exit {res_new_rec['returncode']}; stdout={res_new_rec['stdout']!r}"
+                        ),
+                        status="FAIL",
+                        reason_code="DATA_LOSS_AFTER_UPGRADE",
+                        evidence={
+                            "command": res_new_rec,
+                            "expected_record_id": synth_rec_1_id,
+                            "expected_record_text": synth_rec_1_text,
+                            "data_dir_diff_vs_pre_upgrade": diff_snapshots(pre_upgrade_snapshot, post_read_snapshot),
+                        },
+                    )
+                )
+            else:
+                steps.append(
+                    StepRecord(
+                        step_id="NEW_VERIFY_OLD_RECORD",
+                        phase="Post-Upgrade Verification",
+                        title="Verify new version reads pre-upgrade synthetic record",
+                        expected=f"New version reads back pre-upgrade record '{synth_rec_1_id}'.",
+                        actual=f"Pre-upgrade record '{synth_rec_1_id}' preserved and readable in new version.",
+                        status="PASS",
+                    )
+                )
+
+            res_new_cfg = run_profile_cmd("read_setting", upgraded_app_dir, upgraded_data_dir, active_env)
+            new_cfg_ok = (
+                not res_new_cfg["launch_error"]
+                and res_new_cfg["returncode"] == 0
+                and setting_matches(res_new_cfg["stdout"], synth_setting_key, synth_setting_val)
+            )
+            if not new_cfg_ok:
+                steps.append(
+                    StepRecord(
+                        step_id="NEW_VERIFY_OLD_SETTING",
+                        phase="Post-Upgrade Verification",
+                        title="Verify new version preserves pre-upgrade setting",
+                        expected=f"New version reads back {synth_setting_key}={synth_setting_val}.",
+                        actual=(
+                            f"Pre-upgrade setting {synth_setting_key}={synth_setting_val} lost or altered! "
+                            f"Exit {res_new_cfg['returncode']}; stdout={res_new_cfg['stdout']!r}"
+                        ),
+                        status="FAIL",
+                        reason_code="SETTING_LOSS_AFTER_UPGRADE",
+                        evidence={
+                            "command": res_new_cfg,
+                            "expected_key": synth_setting_key,
+                            "expected_value": synth_setting_val,
+                        },
+                    )
+                )
+            else:
+                steps.append(
+                    StepRecord(
+                        step_id="NEW_VERIFY_OLD_SETTING",
+                        phase="Post-Upgrade Verification",
+                        title="Verify new version preserves pre-upgrade setting",
+                        expected=f"New version reads back {synth_setting_key}={synth_setting_val}.",
+                        actual=f"Pre-upgrade setting preserved: '{res_new_cfg['stdout']}'.",
+                        status="PASS",
+                    )
+                )
+
+            # --- STEP 13: New version write + fresh-process re-read of old record, old setting, new record, new setting ---
+            res_new_add = run_profile_cmd("create_record_2", upgraded_app_dir, upgraded_data_dir, active_env)
+            has_new_setting_cmds = ("set_new_setting" in commands and "read_new_setting" in commands)
+            res_ns_set: Optional[Dict[str, Any]] = None
+            if has_new_setting_cmds:
+                res_ns_set = run_profile_cmd("set_new_setting", upgraded_app_dir, upgraded_data_dir, active_env)
+
+            # After ALL new writes complete, spawn fresh processes to re-read old record, new record, old setting, and new setting!
+            res_post_records = run_profile_cmd("read_records", upgraded_app_dir, upgraded_data_dir, active_env)
+            res_post_old_setting = run_profile_cmd("read_setting", upgraded_app_dir, upgraded_data_dir, active_env)
+            res_post_new_setting: Optional[Dict[str, Any]] = None
+            if has_new_setting_cmds:
+                res_post_new_setting = run_profile_cmd("read_new_setting", upgraded_app_dir, upgraded_data_dir, active_env)
+
+            writes_ok = (
+                not res_new_add["launch_error"]
+                and res_new_add["returncode"] == 0
+                and (
+                    not has_new_setting_cmds
+                    or (res_ns_set is not None and not res_ns_set["launch_error"] and res_ns_set["returncode"] == 0)
+                )
+            )
+            old_rec_retained = (
+                not res_post_records["launch_error"]
+                and res_post_records["returncode"] == 0
+                and record_matches(res_post_records["stdout"], synth_rec_1_id, synth_rec_1_text)
+            )
+            new_rec_persisted = (
+                not res_post_records["launch_error"]
+                and res_post_records["returncode"] == 0
+                and record_matches(res_post_records["stdout"], synth_rec_2_id, synth_rec_2_text)
+            )
+            expected_old_setting_after = (
+                synth_new_setting_val
+                if (has_new_setting_cmds and synth_new_setting_key == synth_setting_key)
+                else synth_setting_val
+            )
+            old_setting_retained = (
+                not res_post_old_setting["launch_error"]
+                and res_post_old_setting["returncode"] == 0
+                and setting_matches(res_post_old_setting["stdout"], synth_setting_key, expected_old_setting_after)
+            )
+            new_setting_persisted = (
+                not has_new_setting_cmds
+                or (
+                    res_post_new_setting is not None
+                    and not res_post_new_setting["launch_error"]
+                    and res_post_new_setting["returncode"] == 0
+                    and setting_matches(res_post_new_setting["stdout"], synth_new_setting_key, synth_new_setting_val)
                 )
             )
 
-        # --- STEP 12: Verify new version reads original record & setting ---
-        res_new_rec = run_profile_cmd("read_records", upgraded_app_dir, upgraded_data_dir, active_env)
-        post_read_snapshot = snapshot_directory(upgraded_data_dir) if not res_new_rec["launch_error"] else {}
-        new_rec_ok = (
-            not res_new_rec["launch_error"]
-            and res_new_rec["returncode"] == 0
-            and record_matches(res_new_rec["stdout"], synth_rec_1_id, synth_rec_1_text)
-        )
-        if not new_rec_ok:
-            steps.append(
-                StepRecord(
-                    step_id="NEW_VERIFY_OLD_RECORD",
-                    phase="Post-Upgrade Verification",
-                    title="Verify new version reads pre-upgrade synthetic record",
-                    expected=f"New version reads back pre-upgrade record '{synth_rec_1_id}' ('{synth_rec_1_text}').",
-                    actual=(
-                        f"Old synthetic record '{synth_rec_1_id}' NOT found after upgrade! "
-                        f"Exit {res_new_rec['returncode']}; stdout={res_new_rec['stdout']!r}"
-                    ),
-                    status="FAIL",
-                    reason_code="DATA_LOSS_AFTER_UPGRADE",
-                    evidence={
-                        "command": res_new_rec,
-                        "expected_record_id": synth_rec_1_id,
-                        "expected_record_text": synth_rec_1_text,
-                        "data_dir_diff_vs_pre_upgrade": diff_snapshots(pre_upgrade_snapshot, post_read_snapshot),
-                    },
+            new_write_ok = (
+                writes_ok
+                and old_rec_retained
+                and new_rec_persisted
+                and old_setting_retained
+                and new_setting_persisted
+            )
+            if not new_write_ok:
+                lost_old_after_write = (
+                    writes_ok
+                    and new_rec_persisted
+                    and new_setting_persisted
+                    and (not old_rec_retained or not old_setting_retained)
                 )
-            )
-        else:
-            steps.append(
-                StepRecord(
-                    step_id="NEW_VERIFY_OLD_RECORD",
-                    phase="Post-Upgrade Verification",
-                    title="Verify new version reads pre-upgrade synthetic record",
-                    expected=f"New version reads back pre-upgrade record '{synth_rec_1_id}'.",
-                    actual=f"Pre-upgrade record '{synth_rec_1_id}' preserved and readable in new version.",
-                    status="PASS",
+                reason_code = "OLD_DATA_LOST_AFTER_NEW_WRITE" if lost_old_after_write else "NEW_WRITE_FAILED"
+                steps.append(
+                    StepRecord(
+                        step_id="NEW_WRITE_AND_VERIFY",
+                        phase="Post-Upgrade Verification",
+                        title="Create new record & modify setting in new version, then re-read old & new data",
+                        expected=(
+                            f"Fresh processes read back old record '{synth_rec_1_id}', old setting "
+                            f"'{synth_setting_key}={expected_old_setting_after}', new record '{synth_rec_2_id}', "
+                            + (
+                                f"and new setting '{synth_new_setting_key}={synth_new_setting_val}'."
+                                if has_new_setting_cmds
+                                else "."
+                            )
+                        ),
+                        actual=(
+                            f"Post-write verification failed: old_record_retained={old_rec_retained}, "
+                            f"old_setting_retained={old_setting_retained} (stdout={res_post_old_setting['stdout']!r}), "
+                            f"new_record_persisted={new_rec_persisted}, new_setting_persisted={new_setting_persisted}."
+                        ),
+                        status="FAIL",
+                        reason_code=reason_code,
+                        evidence={
+                            "create_record_2": res_new_add,
+                            "set_new_setting": res_ns_set,
+                            "read_records_after_writes": res_post_records,
+                            "read_old_setting_after_writes": res_post_old_setting,
+                            "read_new_setting_after_writes": res_post_new_setting,
+                            "old_record_retained": old_rec_retained,
+                            "old_setting_retained": old_setting_retained,
+                            "new_record_persisted": new_rec_persisted,
+                            "new_setting_persisted": new_setting_persisted,
+                        },
+                    )
                 )
-            )
-
-        res_new_cfg = run_profile_cmd("read_setting", upgraded_app_dir, upgraded_data_dir, active_env)
-        new_cfg_ok = (
-            not res_new_cfg["launch_error"]
-            and res_new_cfg["returncode"] == 0
-            and setting_matches(res_new_cfg["stdout"], synth_setting_key, synth_setting_val)
-        )
-        if not new_cfg_ok:
-            steps.append(
-                StepRecord(
-                    step_id="NEW_VERIFY_OLD_SETTING",
-                    phase="Post-Upgrade Verification",
-                    title="Verify new version preserves pre-upgrade setting",
-                    expected=f"New version reads back {synth_setting_key}={synth_setting_val}.",
-                    actual=(
-                        f"Pre-upgrade setting {synth_setting_key}={synth_setting_val} lost or altered! "
-                        f"Exit {res_new_cfg['returncode']}; stdout={res_new_cfg['stdout']!r}"
-                    ),
-                    status="FAIL",
-                    reason_code="SETTING_LOSS_AFTER_UPGRADE",
-                    evidence={
-                        "command": res_new_cfg,
-                        "expected_key": synth_setting_key,
-                        "expected_value": synth_setting_val,
-                    },
+            else:
+                steps.append(
+                    StepRecord(
+                        step_id="NEW_WRITE_AND_VERIFY",
+                        phase="Post-Upgrade Verification",
+                        title="Create new record & modify setting in new version, then re-read old & new data",
+                        expected=(
+                            f"Fresh processes read back old record '{synth_rec_1_id}', old setting "
+                            f"'{synth_setting_key}={expected_old_setting_after}', new record '{synth_rec_2_id}', "
+                            + (
+                                f"and new setting '{synth_new_setting_key}={synth_new_setting_val}'."
+                                if has_new_setting_cmds
+                                else "."
+                            )
+                        ),
+                        actual=(
+                            f"Confirmed via fresh processes: retained old '{synth_rec_1_id}' & "
+                            f"'{synth_setting_key}={expected_old_setting_after}', persisted new '{synth_rec_2_id}'"
+                            + (
+                                f" & '{synth_new_setting_key}={synth_new_setting_val}'."
+                                if has_new_setting_cmds
+                                else "."
+                            )
+                        ),
+                        status="PASS",
+                    )
                 )
-            )
-        else:
-            steps.append(
-                StepRecord(
-                    step_id="NEW_VERIFY_OLD_SETTING",
-                    phase="Post-Upgrade Verification",
-                    title="Verify new version preserves pre-upgrade setting",
-                    expected=f"New version reads back {synth_setting_key}={synth_setting_val}.",
-                    actual=f"Pre-upgrade setting preserved: '{res_new_cfg['stdout']}'.",
-                    status="PASS",
-                )
-            )
-
-        # --- STEP 13: New version write & persistence test ---
-        res_new_add = run_profile_cmd("create_record_2", upgraded_app_dir, upgraded_data_dir, active_env)
-        res_new_read2 = run_profile_cmd("read_records", upgraded_app_dir, upgraded_data_dir, active_env)
-        new_write_ok = (
-            not res_new_add["launch_error"]
-            and res_new_add["returncode"] == 0
-            and not res_new_read2["launch_error"]
-            and res_new_read2["returncode"] == 0
-            and record_matches(res_new_read2["stdout"], synth_rec_2_id, synth_rec_2_text)
-            and record_matches(res_new_read2["stdout"], synth_rec_1_id, synth_rec_1_text)
-        )
-        if "set_new_setting" in commands and "read_new_setting" in commands:
-            res_ns = run_profile_cmd("set_new_setting", upgraded_app_dir, upgraded_data_dir, active_env)
-            res_ns_read = run_profile_cmd("read_new_setting", upgraded_app_dir, upgraded_data_dir, active_env)
-            new_write_ok = new_write_ok and (
-                res_ns["returncode"] == 0
-                and res_ns_read["returncode"] == 0
-                and setting_matches(res_ns_read["stdout"], synth_new_setting_key, synth_new_setting_val)
-            )
-        if not new_write_ok:
-            steps.append(
-                StepRecord(
-                    step_id="NEW_WRITE_AND_VERIFY",
-                    phase="Post-Upgrade Verification",
-                    title="Create new synthetic record / modify setting in new version",
-                    expected=f"New version persists new record '{synth_rec_2_id}' across restart.",
-                    actual=f"New write check failed (add exit={res_new_add['returncode']}, read stdout={res_new_read2['stdout']!r}).",
-                    status="FAIL",
-                    reason_code="NEW_WRITE_FAILED",
-                    evidence={"write": res_new_add, "read": res_new_read2},
-                )
-            )
-        else:
-            steps.append(
-                StepRecord(
-                    step_id="NEW_WRITE_AND_VERIFY",
-                    phase="Post-Upgrade Verification",
-                    title="Create new synthetic record / modify setting in new version",
-                    expected=f"New version writes and re-reads synthetic record '{synth_rec_2_id}'.",
-                    actual=f"Confirmed new write '{synth_rec_2_id}' and retained '{synth_rec_1_id}' in new version.",
-                    status="PASS",
-                )
-            )
 
     # --- STEP 14: Independent-directory rollback using pre-upgrade backup ---
     try:
@@ -2117,7 +2527,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
         extract_dir = tmp_path / "extracted"
         files = safe_extract_zip(zip_path, extract_dir, strip_single_root=not args.no_strip_root)
-        docs = inspect_docs_in_dir(extract_dir)
+        docs = _public_doc_summary(inspect_docs_in_dir(extract_dir))
         executables = [f for f in files if f.lower().endswith((".exe", ".cmd", ".bat", ".ps1"))]
         out = {
             "zip_name": zip_path.name,
@@ -2171,20 +2581,107 @@ def cmd_render_report(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_run(args: argparse.Namespace) -> int:
-    profile = json.loads(Path(args.profile).read_text(encoding="utf-8"))
-    result = execute_verification(
-        profile=profile,
-        old_zip_override=args.old_zip,
-        new_zip_override=args.new_zip,
-        old_sha256_override=args.old_sha256,
-        new_sha256_override=args.new_sha256,
-        checksum_file_override=args.checksum_file,
-        require_checksum=args.require_checksum,
-        work_dir_override=args.work_dir,
-        simulate_platform=args.simulate_platform,
-        sanitize_paths=args.sanitize_paths,
+def _build_profile_load_error_result(
+    profile_path: str,
+    error_message: str,
+    expected_format: str,
+    work_dir_override: Optional[str],
+    simulate_platform: Optional[str],
+    sanitize_paths: bool,
+) -> Dict[str, Any]:
+    effective_platform = simulate_platform or sys.platform
+    work_dir = Path(work_dir_override).resolve() if work_dir_override else Path.cwd()
+    step = StepRecord(
+        step_id="PROFILE_VALIDATION",
+        phase="Configuration & Profile",
+        title="Load and validate verification profile JSON",
+        expected=f"Valid verification profile file ({expected_format}).",
+        actual=error_message,
+        status="FAIL",
+        reason_code="INVALID_PROFILE_PARAMETER",
+        evidence={
+            "field": "profile",
+            "profile_path": profile_path,
+            "expected_format": expected_format,
+            "error": error_message,
+        },
     )
+    result: Dict[str, Any] = {
+        "schema_version": "1.0",
+        "generated_at_utc": utc_now_iso(),
+        "generated_at_local": local_now_iso(),
+        "app_name": "Invalid Verification Profile",
+        "verdict": "FAIL",
+        "expected_versions": {"old": "", "new": ""},
+        "observed_versions": {"old": None, "new": None, "rollback": None},
+        "environment": {
+            "platform": sys.platform,
+            "simulated_platform": simulate_platform,
+            "os": platform.platform(),
+            "python": platform.python_version(),
+            "powershell": get_powershell_version() if effective_platform == "win32" else "N/A (non-Windows)",
+            "work_dir": str(work_dir),
+            "work_dir_has_non_ascii_and_spaces": (
+                any(ord(ch) > 127 for ch in str(work_dir)) and (" " in str(work_dir))
+            ),
+            "auto_created_workdir": False,
+        },
+        "isolation": {
+            "mode": "unknown",
+            "config": {},
+            "host_data_policy": "Profile validation failed before extraction or execution.",
+        },
+        "upgrade": {"method": "unknown", "preserve_paths": []},
+        "packages": {
+            "old": dataclasses.asdict(PackageProvenance(role="old", source="", source_type="missing")),
+            "new": dataclasses.asdict(PackageProvenance(role="new", source="", source_type="missing")),
+        },
+        "documentation": {"files_inspected": [], "unisolatable_hits": [], "hints": {}},
+        "new_documentation": {"files_inspected": [], "unisolatable_hits": [], "hints": {}},
+        "synthetic_data": {},
+        "steps": [dataclasses.asdict(step)],
+    }
+    if sanitize_paths:
+        result = _sanitize_obj(result, work_dir)
+    return result
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    p_path = Path(args.profile)
+    if not p_path.is_file():
+        result = _build_profile_load_error_result(
+            profile_path=str(args.profile),
+            error_message=f"Invalid profile parameter 'profile': file not found ({args.profile}); expected existing UTF-8 JSON object file.",
+            expected_format="existing UTF-8 JSON object file",
+            work_dir_override=args.work_dir,
+            simulate_platform=args.simulate_platform,
+            sanitize_paths=args.sanitize_paths,
+        )
+    else:
+        try:
+            profile = json.loads(p_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            result = _build_profile_load_error_result(
+                profile_path=str(args.profile),
+                error_message=f"Invalid profile parameter 'profile': failed to parse JSON ({exc}); expected valid UTF-8 JSON object ({{...}}).",
+                expected_format="valid UTF-8 JSON object ({...})",
+                work_dir_override=args.work_dir,
+                simulate_platform=args.simulate_platform,
+                sanitize_paths=args.sanitize_paths,
+            )
+        else:
+            result = execute_verification(
+                profile=profile,
+                old_zip_override=args.old_zip,
+                new_zip_override=args.new_zip,
+                old_sha256_override=args.old_sha256,
+                new_sha256_override=args.new_sha256,
+                checksum_file_override=args.checksum_file,
+                require_checksum=args.require_checksum,
+                work_dir_override=args.work_dir,
+                simulate_platform=args.simulate_platform,
+                sanitize_paths=args.sanitize_paths,
+            )
 
     if args.json_out:
         jp = Path(args.json_out)
