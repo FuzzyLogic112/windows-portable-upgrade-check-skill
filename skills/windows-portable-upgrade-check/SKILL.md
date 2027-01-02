@@ -54,13 +54,14 @@ Follow all five stages in order. Invoke bundled scripts through their interprete
 ### Stage 4 — Pre-Upgrade Backup, Documented Upgrade & New Version Check
 
 1. Copy the entire isolated test data directory to `<work_dir>/backups/pre-upgrade-data/` and record per-file SHA-256 hashes.
-2. Apply the upgrade strictly following project documentation (`replace_app_keep_data`, `overlay_extract`, or `side_by_side_copy_data`).
-3. Launch the upgraded new version and verify:
+2. **Inspect the new package's documentation and current isolation config before applying/launching the new version (`NEW_ISOLATION_CHECK`).** If the new release explicitly drops/forbids isolation or its docs cannot confirm support for the configured isolation mode (`portable_dir`, `env_var`, or `cli_flag`), skip executing the new version and mark `UNVERIFIED` (`NEW_ISOLATION_UNVERIFIED`).
+3. Apply the upgrade strictly following project documentation (`replace_app_keep_data`, `overlay_extract`, or `side_by_side_copy_data`).
+4. Launch the upgraded new version and verify:
    - Actual reported version matches expected new version.
    - Pre-upgrade synthetic record (`SYNTH-REC-001`) is readable (if lost -> `FAIL` at `NEW_VERIFY_OLD_RECORD` with stdout/stderr and file diff evidence).
    - Pre-upgrade setting (`theme=high-contrast`) is preserved.
-   - Creating a new synthetic record (`SYNTH-REC-002`) or modifying a setting in the new version persists across a fresh restart.
-4. Even if a post-upgrade data/setting check fails, still execute Stage 5 rollback verification so the report proves whether the pre-upgrade backup recovers user data.
+   - After creating a new synthetic record (`SYNTH-REC-002`) and modifying a setting (`autosave_interval=15`) in the new version, spawn **fresh processes** to re-read **all four** items: old record, old setting, new record, and new setting (if old data/setting is lost after new writes -> `FAIL` at `NEW_WRITE_AND_VERIFY`).
+5. Even if a post-upgrade data/setting check fails, still execute Stage 5 rollback verification so the report proves whether the pre-upgrade backup recovers user data.
 
 ### Stage 5 — Independent-Directory Rollback & Markdown Report
 
